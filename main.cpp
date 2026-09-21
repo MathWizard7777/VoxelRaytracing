@@ -5,9 +5,20 @@ constexpr float pi = 3.141592653589;
 
 constexpr int SCREEN_WIDTH = 640;
 constexpr int SCREEN_HEIGHT = 480;
-constexpr int FRAME_RATE_CAP = 60;
+constexpr int FRAME_RATE_CAP = 240;
 
 constexpr int MAX_BOUNCE_DEPTH = 4;
+
+constexpr float taa_gamma = 0.05f;
+
+uint32_t state = 7777;
+
+inline float xor_rand(uint32_t& state) {
+    state ^= state << 13;
+    state ^= state >> 17;
+    state ^= state << 5;
+    return (state & 0xFFFFFF) / 16777216.0f; 
+}
 
 template<typename DataType>
 struct vec3 {
@@ -200,11 +211,36 @@ struct Chunk {
         else if (t_hit == t_zmin) normal = vec3f(0, 0, (r.d.z > 0) ? -1 : 1);
         else                      normal = vec3f(0, 0, (r.d.z > 0) ? 1 : -1);
 
+        float r1 = xor_rand(state);
+        float r2 = xor_rand(state);
+
+        float phi = pi * 2.0f * r1;
+        float sqrtr = std::sqrt(r2);
+
+        float local_x = std::cos(phi) * sqrtr;
+        float local_y = std::sin(phi) * sqrtr;
+        float local_z = std::sqrt(1.0f - r2);
+
+        vec3f T, B;
+        if (normal.z < -0.9999999f) {
+            T = vec3f(0.0f, -1.0f, 0.0f);
+            B = vec3f(-1.0f, 0.0f, 0.0f);
+        } else {
+            float a = 1.0f / (1.0f + normal.z);
+            float b = -normal.x * normal.y * a;
+            T = vec3f(1.0f - normal.x * normal.x * a, b, -normal.x);
+            B = vec3f(b, 1.0f - normal.y * normal.y * a, -normal.y);
+        }
+
         return HitInfo(
             t_hit,
             Ray(
                 r(t_hit),
-                normal
+                vec3f(
+                    T.x * local_x + B.x * local_y + normal.x * local_z,
+                    T.y * local_x + B.y * local_y + normal.y * local_z,
+                    T.z * local_x + B.z * local_y + normal.z * local_z
+                )
             ),
             vec3f(0.5, 0.5, 0.5)
         );
@@ -241,7 +277,6 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
-    // Allocate a RAM-side framebuffer. Format: 0xRRGGBBAA
     std::vector<uint32_t> localFramebuffer(SCREEN_WIDTH * SCREEN_HEIGHT, 0x000000FF);
 
     Camera cam(
@@ -254,7 +289,10 @@ int main(int argc, char* argv[]) {
 
     vec3f ypr(0, 0, 0);
 
-    Chunk<1, 1, 1> chk(vec3i(0, 0, 2));
+    Chunk<1, 1, 1> chks[2] = {
+        Chunk<1, 1, 1>(vec3i(0, 0, 2)),
+        Chunk<1, 1, 1>(vec3i(1, -1, 2))
+    };
 
     bool isRunning = true;
     SDL_Event event;
@@ -271,7 +309,6 @@ int main(int argc, char* argv[]) {
             }
         }
 
-        // Real-time keyboard state snapshots (ideal for movement/smooth manipulation)
         const bool* keyStates = SDL_GetKeyboardState(nullptr);
         if (keyStates[SDL_SCANCODE_ESCAPE]) isRunning = false; // Graceful escape
         if (keyStates[SDL_SCANCODE_LEFT])  ypr.x -= 0.02;
@@ -294,17 +331,24 @@ int main(int argc, char* argv[]) {
         for (int y = 0; y < SCREEN_HEIGHT; ++y) {
             for (int x = 0; x < SCREEN_WIDTH; ++x) {
                 Ray ray = cam.get_ray(x, y);
-                vec3f col(1, 1, 1);
+                vec3f col(5, 5, 5);
 
                 int depth = 0;
                 while (depth < MAX_BOUNCE_DEPTH) {
-                    HitInfo info = chk.hit(ray);
+                    HitInfo info = HitInfo(-1010101, Ray(), vec3f(0, 0, 0));
+                    for (Chunk<1, 1, 1> chk : chks) {
+                        HitInfo next = chk.hit(ray);
+                        if (next.t > 0.00001f && (next.t < info.t || info.t == -1010101)) {
+                            info = next;
+                        }
+                    }
                     if (info.t < 0.00001f) {
                         if (ray.d.y > 0.9f) {
                             col *= vec3f(2, 2, 2);
                             break;
                         }
-                        col *= vec3f(0.3f, 0.4f, 0.5f);
+                        // col *= vec3f(0.3f, 0.4f, 0.5f);
+                        col *= vec3f(0, 0, 0);
                         break;
                     }
 
@@ -312,10 +356,13 @@ int main(int argc, char* argv[]) {
                     col *= info.col;
                     depth ++;
                 }
+                int prev_r = localFramebuffer[y * SCREEN_WIDTH + x] >> 24;
+                int prev_g = localFramebuffer[y * SCREEN_WIDTH + x] >> 16 & 0xFF;
+                int prev_b = localFramebuffer[y * SCREEN_WIDTH + x] >> 8 & 0xFF;
 
-                uint8_t r = (uint8_t)(col.x * 255);
-                uint8_t g = (uint8_t)(col.y * 255);
-                uint8_t b = (uint8_t)(col.z * 255);
+                uint8_t r = (uint8_t)(col.x * 255.0f * taa_gamma + prev_r * (1.0f - taa_gamma));
+                uint8_t g = (uint8_t)(col.y * 255.0f * taa_gamma + prev_g * (1.0f - taa_gamma));
+                uint8_t b = (uint8_t)(col.z * 255.0f * taa_gamma + prev_b * (1.0f - taa_gamma));
                 uint8_t a = 255;
 
                 uint32_t pixelColor = (r << 24) | (g << 16) | (b << 8) | a;
